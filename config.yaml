@@ -56,3 +56,14 @@ scoring:
   federal_bid_type: Federal Bids
   federal_note: federal (CAGE/SAM required)
   digest_min_score: 3
+
+# Morning heads-up: after the sweep, `bid-radar draft` saves one Gmail draft (never sends)
+# listing new rows at or above min_score in these states. Quiet days save nothing.
+# Turn it on and set `account` in config.local.yaml; the App Password comes from password_env.
+notify:
+  draft:
+    enabled: false
+    account: null
+    min_score: 4
+    states: [Colorado, Wyoming, Nebraska, Kansas, Oklahoma, New Mexico, Arizona, Utah]
+    password_env: SMTP_APP_PASSWORD

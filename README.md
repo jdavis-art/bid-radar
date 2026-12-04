@@ -195,3 +195,15 @@ suite scores the 4,237 rows of the 2026-09-04 sweep with the shipped
 77 at 1, 2 at 2, 67 at 3, 14 at 4, and 4 at 5, with every row's score
 and note matching. If that test fails after a config edit, the config
 changed the rules; the fixture is the reference.
+
+## Morning draft
+
+After each scheduled sweep, `bid-radar draft` saves one Gmail draft to
+your own mailbox (it never sends) listing rows that are new since the
+previous run, score 4 or higher, and sit in Colorado or a neighboring
+state. A quiet morning saves nothing, and a row is never listed twice
+(`data/drafted.json`). Settings are under `notify.draft` in
+`config.yaml`; switch it on and set `account` in `config.local.yaml`.
+The Google App Password is read from the `SMTP_APP_PASSWORD`
+environment variable and never printed. `bid-radar draft --dry-run`
+prints the draft instead of saving it.

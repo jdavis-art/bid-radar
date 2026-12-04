@@ -12,6 +12,7 @@ from .cookies import redact
 from .dedupe import link_duplicates
 from .digest import write_digest
 from .normalize import normalize
+from . import notify
 from .scoring import Rules, score
 from .sources.base import NeedsCookie, NeedsKey, RateLimited
 from .sources.bidnet import BidNetSource, FederalNotice
@@ -121,6 +122,11 @@ def cmd_digest(cfg, args):
     return 0
 
 
+def cmd_draft(cfg, args):
+    return notify.run(cfg, resolve_path(cfg, "data_dir"), resolve_path(cfg, "output_dir"), dt.datetime.now(),
+                      dry_run=args.dry_run, digest_file=Path(args.digest) if args.digest else None)
+
+
 def _previous_run_start(store: Store) -> dt.datetime | None:
     rows = store.db.execute("select started from runs where finished is not null order by id desc limit 2").fetchall()
     return dt.datetime.fromisoformat(rows[1]["started"]) if len(rows) > 1 else None
@@ -202,6 +208,10 @@ def main(argv=None) -> int:
         sp.set_defaults(fn=fn)
     sp = sub.add_parser("abstract"); sp.add_argument("ids", nargs="+"); sp.set_defaults(fn=cmd_abstract)
     sp = sub.add_parser("mark"); sp.add_argument("uid"); sp.add_argument("status", choices=["new", "seen", "dismissed", "pursued"]); sp.set_defaults(fn=cmd_mark)
+    sp = sub.add_parser("draft", help="save a Gmail draft listing today's new high-scoring bids (never sends)")
+    sp.add_argument("--dry-run", action="store_true", help="print the draft instead of saving it")
+    sp.add_argument("--digest", help="use this digest JSON instead of today's")
+    sp.set_defaults(fn=cmd_draft)
     sp = sub.add_parser("login", help="store a source's sign-in so the sweep logs in by itself")
     sp.add_argument("source", choices=["bidnet"])
     sp.add_argument("--forget", action="store_true", help="remove the stored sign-in")
