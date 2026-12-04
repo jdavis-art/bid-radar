@@ -23,11 +23,41 @@ py -m venv .venv
 Runtime dependencies are `requests`, `lxml`, and `pyyaml`. Tests use
 `pytest`.
 
-## Auth handoff
+## Sign-in
 
-BidNet Direct and PublicPurchase are plain HTML behind a session cookie.
-The pipeline reads that cookie from a "Copy as cURL" file in your user
-profile. No browser automation is involved.
+BidNet Direct and PublicPurchase are plain HTML behind a login. No
+browser automation is involved.
+
+### BidNet Direct: stored sign-in (recommended)
+
+Store the account's username and password once:
+
+```
+bid-radar login bidnet
+```
+
+It asks for both (the password is not echoed), tests the sign-in
+against the site, and only if it works saves them in Windows
+Credential Manager under `bid-radar-bidnet`. A sign-in the site
+refuses is not stored, and the command prints the site's own message.
+From then on every sweep signs in by itself and starts a fresh session,
+so a scheduled run does not depend on a browser being open. If the
+site later refuses the stored sign-in (a changed password, say), the
+sweep records that once in `~/.bid-radar-bidnet-rejected` and stops
+trying, so a daily run cannot lock the account; running the login
+command again clears it. The
+password is encrypted for the signed-in Windows user. It is never
+written to config, logs, error messages, or this repository.
+`bid-radar login bidnet --forget` removes it. On other systems, set
+`BIDNET_USERNAME` and `BIDNET_PASSWORD` in the environment instead.
+
+If the site ever adds a step after the password (a verification code,
+a notice to accept), the source reports `needs_cookie` and says so.
+
+### Pasted cookie (fallback, and the only route for PublicPurchase)
+
+When no sign-in is stored, the pipeline reads a session cookie from a
+"Copy as cURL" file in your user profile.
 
 1. Log in to the site in Chrome.
 2. Press F12, open the Network tab, and reload the page.
@@ -41,6 +71,7 @@ profile. No browser automation is involved.
 | PublicPurchase | `~/.publicpurchase-curl.txt` |
 
 Session cookies die when Chrome closes, so paste right before a sweep.
+That is why a scheduled morning run cannot rely on this route.
 When a cookie is stale the source reports `needs_cookie`, the sweep
 continues with the other sources, and the run log records it. Error
 messages name the file path only; cookie values are never printed or
@@ -48,7 +79,14 @@ logged.
 
 PublicPurchase requires a vendor registration before any agency shows
 bids. Without one the source reports `needs_cookie` in the run summary
-and the digest rather than pretending the market is empty.
+and the digest rather than pretending the market is empty. If you have
+no vendor account, turn the source off in `config.local.yaml`:
+
+```yaml
+sources:
+  publicpurchase:
+    enabled: false
+```
 
 ## SAM.gov key
 
@@ -104,6 +142,7 @@ All commands run through the console script installed in the venv.
 | `bid-radar digest [--since YYYY-MM-DD]` | Rewrite today's digest without sweeping. |
 | `bid-radar abstract <id> [<id> ...]` | Print a BidNet abstract page's fields and description. |
 | `bid-radar mark <uid> new\|seen\|dismissed\|pursued` | Set a row's triage status. Dismissed rows leave the open list. |
+| `bid-radar login bidnet [--forget]` | Store (or remove) the BidNet sign-in in Windows Credential Manager and test it. |
 
 `--root`, `--data-dir`, and `--output-dir` override the project root,
 the SQLite location, and the digest folder for a single invocation.

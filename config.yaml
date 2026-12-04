@@ -4,7 +4,8 @@ log_dir: ./logs
 sources:
   bidnet:
     enabled: true
-    cookie_file: ~/.bidnet-curl.txt
+    credential_target: bid-radar-bidnet   # stored sign-in (bid-radar login bidnet); used first when present
+    cookie_file: ~/.bidnet-curl.txt       # pasted-cookie fallback
     base_url: https://www.bidnetdirect.com
     page_size: 100
     max_pages: 60

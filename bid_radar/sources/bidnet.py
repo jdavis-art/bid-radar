@@ -3,25 +3,112 @@
 - rows are tr.mets-table-row; strip <script> before reading text;
 - native abstracts live at /private/solicitations/<id>/abstract (GET without the query string);
 - aggregated notices live at /private/supplier/solicitations/notice/<id>/abstract;
-- federal notices 404 everywhere here (read them from SAM.gov)."""
+- federal notices 404 everywhere here (read them from SAM.gov).
+
+Auth (2026-12-01): a stored sign-in is used when there is one, so every run starts a fresh session.
+The pasted-cookie file is the fallback. A pasted session cookie dies when the browser closes, which
+left a scheduled morning run with nothing to use. See `sign_in` and `bid_radar/credentials.py`."""
 from __future__ import annotations
 
+import datetime as dt
 import re
 import time
+from pathlib import Path
 from typing import Iterator
+from urllib.parse import urljoin
 
 import requests
 from lxml import html as lxhtml
 
 from ..cookies import cookie_header_from_curl_file, CookieFileMissing, CookieNotFound
+from ..credentials import get_login
 from .base import NeedsCookie, HEALTH_OK, HEALTH_NEEDS_COOKIE, HEALTH_DOWN
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
+SEARCH_PATH = "/private/supplier/solicitations/search"
+DEFAULT_CREDENTIAL_TARGET = "bid-radar-bidnet"
+
 
 class FederalNotice(Exception):
     pass
+
+
+class SignInRejected(NeedsCookie):
+    """The site refused the username and password. Carries the site's own notice, never the sign-in."""
+
+    def __init__(self, source: str, notice: str = ""):
+        said = f' The site said: "{notice}"' if notice else ""
+        super().__init__(source, f"the sign-in was rejected.{said} Run `bid-radar login bidnet` again")
+        self.notice = notice
+
+
+def rejection_marker(target: str) -> Path:
+    """A file in the user profile that records a rejected stored sign-in. While it exists the
+    stored sign-in is not tried, so a scheduled sweep cannot lock the account by posting a bad
+    password every day. `bid-radar login` clears it. It holds a date and nothing else."""
+    return Path.home() / f".{target}-rejected"
+
+
+def site_notice(r, hide: tuple[str, ...] = ()) -> str:
+    """The error panel a login page shows, as one short line. Anything in `hide` is cut out."""
+    d = lxhtml.fromstring(r.content, base_url=r.url)
+    for el in d.xpath("//*[contains(concat(' ', normalize-space(@class), ' '), ' error ')]"):
+        said = re.sub(r"\s+", " ", el.text_content()).strip()
+        for secret in hide:
+            if secret:
+                said = said.replace(secret, "[hidden]")
+        if said:
+            return said[:200]
+    return ""
+
+
+def page_forms(r) -> list[tuple[str, dict]]:
+    """Every form on a response as (absolute action URL, {input name: value})."""
+    d = lxhtml.fromstring(r.content, base_url=r.url)
+    out = []
+    for form in d.xpath("//form"):
+        fields = {}
+        for inp in form.xpath(".//input[@name]"):
+            if (inp.get("type") or "").lower() in ("checkbox", "radio") and inp.get("checked") is None:
+                continue
+            fields[inp.get("name")] = inp.get("value") or ""
+        out.append((urljoin(r.url, form.get("action") or r.url), fields))
+    return out
+
+
+def sign_in(session, base_url: str, username: str, password: str, source: str = "bidnet", max_steps: int = 8):
+    """Log a session in through the site's single sign-on and return the last response.
+
+    Verified 2026-12-01 without credentials: a request for a private page answers with an
+    auto-submit form carrying SAMLRequest for the identity provider; the provider answers with a
+    login form (j_username, j_password, hidden serviceName and _eventId_proceed). After the login
+    the provider hands back a SAMLResponse auto-submit form for the site. This walks those pages:
+    relay every SAML auto-submit form, fill the login form once, stop at the first page that is
+    neither. The login form coming back a second time means the sign-in was rejected. The caller
+    checks that the last page is the search page. Neither the username nor the password is ever
+    put in an error message."""
+    r = session.get(base_url.rstrip("/") + SEARCH_PATH, timeout=90)
+    submitted = False
+    for _ in range(max_steps):
+        forms = page_forms(r)
+        login = next((f for f in forms if "j_username" in f[1] and "j_password" in f[1]), None)
+        if login:
+            if submitted:
+                raise SignInRejected(source, site_notice(r, hide=(username, password)))
+            action, fields = login
+            fields = dict(fields, j_username=username, j_password=password)
+            fields.setdefault("_eventId_proceed", "")
+            r = session.post(action, data=fields, timeout=90)
+            submitted = True
+            continue
+        relay = next((f for f in forms if "SAMLRequest" in f[1] or "SAMLResponse" in f[1]), None)
+        if relay:
+            r = session.post(relay[0], data=relay[1], timeout=90)
+            continue
+        break
+    return r
 
 
 def strip_scripts(d):
@@ -103,26 +190,57 @@ def parse_abstract(d):
 class BidNetSource:
     name = "bidnet"
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, login: tuple[str, str] | None = None):
         self.cfg = cfg
+        self._login = login         # a sign-in to try as given, without reading or touching the store
         self.base = cfg.get("base_url", "https://www.bidnetdirect.com").rstrip("/")
         self.page_size = int(cfg.get("page_size", 100))
         self.max_pages = int(cfg.get("max_pages", 60))
         self.pause = float(cfg.get("pause_seconds", 1.0))
         self.saved_search_ids = [str(x) for x in (cfg.get("saved_search_ids") or [])]
         self._session = None
+        self.auth = None            # "sign-in" or "cookie" once a session exists
         self.log = print
 
     # ---------------------------------------------------------------- http
     def _s(self) -> requests.Session:
         if self._session is None:
-            try:
-                cookie = cookie_header_from_curl_file(self.cfg.get("cookie_file", "~/.bidnet-curl.txt"))
-            except (CookieFileMissing, CookieNotFound) as e:
-                raise NeedsCookie(self.name, str(e)) from None
             s = requests.Session()
             s.headers.update({"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-                              "Accept-Language": "en-US,en;q=0.9", "Cookie": cookie})
+                              "Accept-Language": "en-US,en;q=0.9"})
+            marker = rejection_marker(self.cfg.get("credential_target", DEFAULT_CREDENTIAL_TARGET))
+            rejected_on = ""
+            login = self._login
+            if login is None:
+                if marker.exists():
+                    # Rejected on an earlier run. Do not post it again: repeated failures lock accounts.
+                    rejected_on = marker.read_text(encoding="utf-8").strip()[:40]
+                else:
+                    login = get_login("BIDNET", self.cfg.get("credential_target", DEFAULT_CREDENTIAL_TARGET))
+            if login:
+                # A stored sign-in wins: a fresh session every run, nothing to paste.
+                try:
+                    r = sign_in(s, self.base, login[0], login[1], source=self.name)
+                except SignInRejected:
+                    if self._login is None:
+                        marker.write_text(dt.date.today().isoformat(), encoding="utf-8")
+                    raise
+                d = strip_scripts(lxhtml.fromstring(r.content, base_url=r.url))
+                if not (saved_searches(d) or result_count(d)):
+                    raise NeedsCookie(self.name, "signed in, but the search page did not load; the site may want "
+                                                 "an extra step (a verification code or a notice to accept). "
+                                                 "Log in once in a browser, then run the sweep again")
+                self.auth = "sign-in"
+            else:
+                try:
+                    cookie = cookie_header_from_curl_file(self.cfg.get("cookie_file", "~/.bidnet-curl.txt"))
+                except (CookieFileMissing, CookieNotFound) as e:
+                    why = (f"the stored sign-in was rejected on {rejected_on} and is not being retried "
+                           "(run `bid-radar login bidnet`)" if rejected_on
+                           else "no stored sign-in (run `bid-radar login bidnet`)")
+                    raise NeedsCookie(self.name, f"{why} and no usable cookie file. {e}") from None
+                s.headers["Cookie"] = cookie
+                self.auth = "cookie"
             self._session = s
         return self._session
 

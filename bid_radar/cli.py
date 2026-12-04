@@ -147,6 +147,47 @@ def cmd_mark(cfg, args):
     return 0
 
 
+def cmd_login(cfg, args, ask=input, ask_secret=None):
+    """Try a source's sign-in against the site and, only if it works, store it in Windows
+    Credential Manager. A sign-in the site refuses is never stored, so a scheduled sweep cannot
+    keep posting a bad password. The password is read without echo and is never printed, logged
+    or written to a file."""
+    import getpass
+    from .credentials import delete_credential, write_credential
+    from .sources.bidnet import DEFAULT_CREDENTIAL_TARGET, SignInRejected, rejection_marker
+
+    ask_secret = ask_secret or getpass.getpass
+    source_cfg = cfg["sources"]["bidnet"]
+    target = source_cfg.get("credential_target", DEFAULT_CREDENTIAL_TARGET)
+    if args.forget:
+        rejection_marker(target).unlink(missing_ok=True)
+        print("stored sign-in removed" if delete_credential(target) else "no stored sign-in to remove")
+        return 0
+    username = ask("BidNet username: ").strip()
+    password = ask_secret("BidNet password (typing is hidden): ")
+    if not username or not password:
+        print("! nothing stored: the username and the password are both required")
+        return 1
+    print("Testing the sign-in...")
+    try:
+        BidNetSource(source_cfg, login=(username, password))._s()
+    except SignInRejected as e:
+        said = f' BidNet said: "{e.notice}"' if e.notice else ""
+        print(f"bidnet: rejected, nothing stored.{said}")
+        print("Sign in at the site in a browser to confirm the username and password, then run this again.")
+        return 1
+    except NeedsCookie as e:
+        print(f"bidnet: not stored. {redact(str(e))}")
+        return 1
+    except Exception as e:  # noqa: BLE001 - report, never echo secrets
+        print(f"bidnet: could not reach the site ({type(e).__name__}); nothing stored. Try again.")
+        return 1
+    write_credential(target, username, password)
+    rejection_marker(target).unlink(missing_ok=True)
+    print(f"bidnet: ok. Stored in Windows Credential Manager as '{target}'. The sweep now signs in by itself.")
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="bid-radar")
     p.add_argument("--root", help="project root holding config.yaml")
@@ -161,6 +202,10 @@ def main(argv=None) -> int:
         sp.set_defaults(fn=fn)
     sp = sub.add_parser("abstract"); sp.add_argument("ids", nargs="+"); sp.set_defaults(fn=cmd_abstract)
     sp = sub.add_parser("mark"); sp.add_argument("uid"); sp.add_argument("status", choices=["new", "seen", "dismissed", "pursued"]); sp.set_defaults(fn=cmd_mark)
+    sp = sub.add_parser("login", help="store a source's sign-in so the sweep logs in by itself")
+    sp.add_argument("source", choices=["bidnet"])
+    sp.add_argument("--forget", action="store_true", help="remove the stored sign-in")
+    sp.set_defaults(fn=cmd_login)
     args = p.parse_args(argv)
     cfg = load_config(Path(args.root) if args.root else None)
     if args.data_dir:
